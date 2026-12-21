@@ -1,6 +1,6 @@
 /* YonyYony Word Book — keeps the app shell available so it opens instantly,
    even with a weak connection. Page updates arrive on the next launch. */
-const CACHE = 'yony-wordbook-v2';
+const CACHE = 'yony-wordbook-v3';
 const SHELL = [
   './',
   './index.html',

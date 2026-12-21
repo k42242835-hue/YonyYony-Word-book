@@ -1015,17 +1015,95 @@ function parseApi(data, word){
     e: guessIcon(defs.join(' '), data[0].word || word)
   };
 }
-async function fetchEntry(word, ms){
+/* 2nd source: Datamuse — supplies a US IPA (ipa_pron) and definitions for words missing from dictionaryapi.dev */
+function datamuseIpa(tags){
+  const tag = (Array.isArray(tags) ? tags : []).find(t => typeof t === 'string' && t.indexOf('ipa_pron:') === 0);
+  if (!tag) return '';
+  let raw = tag.slice('ipa_pron:'.length).trim();
+  if (!raw) return '';
+  /* dark L → plain l, drop stress marks, then present it between slashes like the other entries */
+  raw = raw.replace(/ɫ/g, 'l').replace(/[ˈˌ]/g, '').replace(/^[\/\[]+|[\/\]]+$/g, '');
+  if (!raw) return '';
+  return tidyIpa('/' + raw + '/');
+}
+function parseDatamuse(data, word){
+  if (!Array.isArray(data) || !data.length) return null;
+  const item = data[0];
+  if (!item || typeof item.word !== 'string' || item.word.toLowerCase() !== word.toLowerCase()) return null;
+  const defs = Array.isArray(item.defs) ? item.defs : [];
+  const tags = Array.isArray(item.tags) ? item.tags : [];
+  const hasIpa = tags.some(t => typeof t === 'string' && t.indexOf('ipa_pron:') === 0);
+  if (!hasIpa && !defs.length) return null;
+  return {
+    w: item.word.toLowerCase(),
+    ipa: datamuseIpa(tags),
+    audio: '',
+    e: guessIcon(defs.join(' '), item.word)
+  };
+}
+/* 3rd source: Wiktionary — definition only, so rare words and sound words still show a card */
+function wiktionaryText(html){
+  const box = document.createElement('div');
+  box.innerHTML = String(html || '');
+  return (box.textContent || '').replace(/\s+/g, ' ').trim();
+}
+function parseWiktionary(data, word){
+  if (!data || !Array.isArray(data.en)) return null;
+  for (const block of data.en){
+    const defs = Array.isArray(block && block.definitions) ? block.definitions : [];
+    for (const d of defs){
+      const text = wiktionaryText(d && d.definition);
+      if (text) return {w: word, ipa: '', audio: '', e: guessIcon(text, word)};
+    }
+  }
+  return null;
+}
+async function fetchJson(url, ms){
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms || 8000);
-  let res;
   try {
-    res = await fetch('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(word), {signal: ctrl.signal, mode: 'cors'});
+    return await fetch(url, {signal: ctrl.signal, mode: 'cors'});
   } finally { clearTimeout(timer); }
+}
+async function fetchDictionaryApi(word, ms){
+  const res = await fetchJson('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(word), ms);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error('http ' + res.status);
-  const data = await res.json();
-  return parseApi(data, word);
+  return parseApi(await res.json(), word);
+}
+async function fetchDatamuse(word, ms){
+  const res = await fetchJson('https://api.datamuse.com/words?sp=' + encodeURIComponent(word) + '&md=drp&ipa=1&max=1', ms);
+  if (!res.ok) throw new Error('http ' + res.status);
+  return parseDatamuse(await res.json(), word);
+}
+async function fetchWiktionary(word, ms){
+  const res = await fetchJson('https://en.wiktionary.org/api/rest_v1/page/definition/' + encodeURIComponent(word), ms);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error('http ' + res.status);
+  return parseWiktionary(await res.json(), word);
+}
+async function fetchEntry(word, ms){
+  const timeout = ms || 8000;
+  let weak = null, answered = 0, errors = 0;
+  const stage = async fn => {
+    try { const r = await fn(); answered++; return r; }
+    catch (e) { errors++; return null; }
+  };
+  /* 1) dictionaryapi.dev */
+  let api = await stage(() => fetchDictionaryApi(word, timeout));
+  if (api) {
+    if (api.ipa || api.audio) return api;
+    weak = api; /* keep it in case the backups have nothing better */
+  }
+  /* 2) Datamuse */
+  api = await stage(() => fetchDatamuse(word, timeout));
+  if (api) return api;
+  /* 3) Wiktionary */
+  api = await stage(() => fetchWiktionary(word, timeout));
+  if (api) return api;
+  if (weak) return weak;
+  if (!answered && errors) throw new Error('dictionary unavailable');
+  return null;
 }
 
 /* ---------- base form of a changed word ---------- */
