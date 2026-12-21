@@ -1082,6 +1082,26 @@ async function fetchWiktionary(word, ms){
   if (!res.ok) throw new Error('http ' + res.status);
   return parseWiktionary(await res.json(), word);
 }
+/* a phrase like "fairy tales": join the IPA of each word with a space */
+async function phraseIpa(word, timeout){
+  const parts = String(word).trim().split(/\s+/).slice(0, 4);
+  if (parts.length < 2) return null;
+  const rs = await Promise.all(parts.map(p => fetchEntry(p, timeout).catch(() => null)));
+  const ipas = rs.map(r => (r && r.ipa) ? String(r.ipa).trim().replace(/^\/+|\/+$/g, '').trim() : '');
+  if (ipas.some(s => !s)) return null;
+  return { ipa: '/' + ipas.join(' ') + '/', e: rs.map(r => r && r.e).find(x => x && x !== '✨') || '' };
+}
+async function withPhraseIpa(word, entry, timeout){
+  if (!/\s/.test(word)) return entry;
+  /* a full transcription that already separates the words is good as it is */
+  if (entry && entry.ipa && /\s/.test(entry.ipa)) return entry;
+  const ph = await phraseIpa(word, timeout);
+  if (!ph) return entry;
+  return Object.assign({w: word, ipa: '', audio: '', e: '✨'}, entry || {}, {
+    ipa: ph.ipa,
+    e: (entry && entry.e && entry.e !== '✨') ? entry.e : (ph.e || (entry && entry.e) || '✨')
+  });
+}
 async function fetchEntry(word, ms){
   const timeout = ms || 8000;
   let weak = null, answered = 0, errors = 0;
@@ -1089,21 +1109,51 @@ async function fetchEntry(word, ms){
     try { const r = await fn(); answered++; return r; }
     catch (e) { errors++; return null; }
   };
+  let out = null;
   /* 1) dictionaryapi.dev */
   let api = await stage(() => fetchDictionaryApi(word, timeout));
   if (api) {
-    if (api.ipa || api.audio) return api;
-    weak = api; /* keep it in case the backups have nothing better */
+    if (api.ipa) {
+      out = api;
+    } else {
+      /* the API often has the audio but no written IPA (colouring, colour):
+         keep that entry (audio, icon) and fill ipa only from Datamuse */
+      weak = api;
+      const dm = await stage(() => fetchDatamuse(word, timeout));
+      if (dm && dm.ipa) {
+        weak.ipa = dm.ipa;
+        if ((!weak.e || weak.e === '✨') && dm.e) weak.e = dm.e;
+        out = weak;
+      } else if (dm && (!weak.e || weak.e === '✨') && dm.e) {
+        weak.e = dm.e;
+      }
+    }
+  } else {
+    /* 2) Datamuse */
+    api = await stage(() => fetchDatamuse(word, timeout));
+    if (api) {
+      if (api.ipa) out = api;
+      else {
+        weak = weak || api;
+        if ((!weak.e || weak.e === '✨') && api.e) weak.e = api.e;
+      }
+    }
   }
-  /* 2) Datamuse */
-  api = await stage(() => fetchDatamuse(word, timeout));
-  if (api) return api;
-  /* 3) Wiktionary */
-  api = await stage(() => fetchWiktionary(word, timeout));
-  if (api) return api;
-  if (weak) return weak;
-  if (!answered && errors) throw new Error('dictionary unavailable');
-  return null;
+  /* 3) Wiktionary — definition only, so rare words and sound words still show a card */
+  if (!out) {
+    api = await stage(() => fetchWiktionary(word, timeout));
+    if (api) {
+      if (weak) { if ((!weak.e || weak.e === '✨') && api.e) weak.e = api.e; out = weak; }
+      else out = api;
+    } else if (weak) {
+      out = weak;
+    }
+  }
+  if (!out) {
+    if (!answered && errors) throw new Error('dictionary unavailable');
+    return null;
+  }
+  return withPhraseIpa(word, out, timeout);
 }
 
 /* ---------- base form of a changed word ---------- */
@@ -1128,13 +1178,17 @@ function regularCandidates(w){
   if (w.length >= 3 && w.endsWith('s') && !/(ss|us|is)$/.test(w)) add(w.slice(0, -1));
   return out;
 }
-function localData(word){
+function localData(word, opts){
+  const keepEmpty = !!(opts && opts.keepEmpty);
   const l = LOCAL_MAP.get(word);
   if (l) return {w: l.w, ipa: l.ipa, e: l.e, ex: l.ex, audio: ''};
+  /* old cache entries saved with ipa:'' (from before the Datamuse backup) are
+     skipped while online so the word is looked up again; keepEmpty is for the
+     offline fallback only */
   const c = cache[word];
-  if (c) return {w: c.w || word, ipa: c.ipa || '', e: c.e || '✨', ex: '', audio: c.audio || ''};
+  if (c && (c.ipa || keepEmpty)) return {w: c.w || word, ipa: c.ipa || '', e: c.e || '✨', ex: '', audio: c.audio || ''};
   const s = saved.find(x => x.w === word);
-  if (s) return {w: s.w, ipa: s.ipa || '', e: s.e || '✨', ex: s.ex || '', audio: s.audio || ''};
+  if (s && (s.ipa || keepEmpty)) return {w: s.w, ipa: s.ipa || '', e: s.e || '✨', ex: s.ex || '', audio: s.audio || ''};
   return null;
 }
 async function resolveBase(w){
@@ -1297,8 +1351,9 @@ async function show(raw){
   if (mine !== seq) return;
 
   if (!api) {
-    if (quick) {
-      paintCard(Object.assign({}, quick, {e: (base && base.e) || quick.e, ex: (base && base.ex) || quick.ex}), {base: base, offline: failed});
+    const fallback = quick || localData(w, {keepEmpty: true});
+    if (fallback) {
+      paintCard(Object.assign({}, fallback, {e: (base && base.e) || fallback.e, ex: (base && base.ex) || fallback.ex}), {base: base, offline: failed});
     } else if (base) {
       paintCard({w: w, ipa: '', e: base.e || '✨', ex: base.ex || '', audio: ''}, {base: base, offline: failed});
     } else {
@@ -1312,7 +1367,7 @@ async function show(raw){
   renderRecent();
   paintCard({
     w: w,
-    ipa: (local && local.ipa) || (quick && quick.ipa) || api.ipa || '',
+    ipa: (local && local.ipa) || api.ipa || (quick && quick.ipa) || '',
     e: (base && base.e) || (local && local.e) || (quick && quick.e) || api.e || '✨',
     ex: (base && base.ex) || (quick && quick.ex) || '',
     audio: api.audio || (quick && quick.audio) || ''
