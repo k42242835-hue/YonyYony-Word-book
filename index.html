@@ -1183,12 +1183,14 @@ function localData(word, opts){
   const l = LOCAL_MAP.get(word);
   if (l) return {w: l.w, ipa: l.ipa, e: l.e, ex: l.ex, audio: ''};
   /* old cache entries saved with ipa:'' (from before the Datamuse backup) are
-     skipped while online so the word is looked up again; keepEmpty is for the
-     offline fallback only */
+     skipped while online so the word is looked up again; a phrase saved with a
+     glued IPA (no space between the words) is looked up again too so it is
+     rebuilt word by word; keepEmpty is for the offline fallback only */
+  const usable = ipa => keepEmpty || (!!ipa && (!/\s/.test(word) || /\s/.test(ipa)));
   const c = cache[word];
-  if (c && (c.ipa || keepEmpty)) return {w: c.w || word, ipa: c.ipa || '', e: c.e || '✨', ex: '', audio: c.audio || ''};
+  if (c && usable(c.ipa)) return {w: c.w || word, ipa: c.ipa || '', e: c.e || '✨', ex: '', audio: c.audio || ''};
   const s = saved.find(x => x.w === word);
-  if (s && (s.ipa || keepEmpty)) return {w: s.w, ipa: s.ipa || '', e: s.e || '✨', ex: s.ex || '', audio: s.audio || ''};
+  if (s && usable(s.ipa)) return {w: s.w, ipa: s.ipa || '', e: s.e || '✨', ex: s.ex || '', audio: s.audio || ''};
   return null;
 }
 async function resolveBase(w){
